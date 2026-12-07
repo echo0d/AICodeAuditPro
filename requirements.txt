@@ -6,7 +6,8 @@ openai
 tiktoken
 networkx
 matplotlib
+tqdm
 
 # 可选依赖 - 根据需要安装
 # anthropic  # 用于Claude模型
-# azure-openai  # 用于Azure OpenAI
+# Azure OpenAI 直接使用上面的 openai 包，无需额外依赖。

@@ -10,6 +10,7 @@ from tqdm import tqdm
 
 from audit import scan_project_struct, print_source_dir, traverse_source_dir_bfs, get_all_source_files_bfs
 from audit.agent import agent_1, agent_2
+from audit.llm_factory import LLMFactory
 from core import C
 from core.models import SourceFile
 from utils import is_cmd_mode, gen_graph_by_codeunits, calculate_md5, find_all_paths, write_file, gen_text_from_path
@@ -20,7 +21,7 @@ def init():
     logger.add(sink="app.log", rotation="50 MB", format="{time} | {level} | {message}")
     #初始化参数配置
     logger.info("加载配置文件config.yaml")
-    logger.info(C.dict())
+    logger.info(f"LLM provider={C.llm.provider}, model={C.llm.model}")
     #判断执行模式
     logger.info("当前命令行模式:"+str(is_cmd_mode()))
     # 创建ArgumentParser对象
@@ -39,15 +40,18 @@ def init():
         os.makedirs(args.o)
     return args
 #
-async def async_run_agent_1(source_file_list:List[SourceFile],out_file,batch_size=10):
+async def async_run_agent_1(source_file_list:List[SourceFile],out_file,client,batch_size=10):
     logger.info(f"当前batch_size:{batch_size}")
     batches = [source_file_list[i:i + batch_size] for i in range(0, len(source_file_list), batch_size)]
     res_list=[]
     # logger.debug(source_file_list)
     for batch in tqdm(batches,total=len(batches),desc="异步并发执行中..."):
-        tasks = [asyncio.create_task(agent_1(s)) for s in batch]
-        r_list=await asyncio.gather(*tasks)
+        tasks = [asyncio.create_task(agent_1(s, client)) for s in batch]
+        # 等待整个批次结束，避免异常后其他请求仍在使用已关闭的客户端。
+        r_list=await asyncio.gather(*tasks, return_exceptions=True)
         for r in r_list:
+            if isinstance(r, BaseException):
+                raise r
             if r is None:
                 continue
             res_list.extend(r)
@@ -57,7 +61,7 @@ async def async_run_agent_1(source_file_list:List[SourceFile],out_file,batch_siz
     nx.write_graphml(g, out_file)
     logger.info(f"Agent_1计算完毕，输出文件:{out_file}")
 
-async def async_run_agent_2(g:nx.Graph,out_file,batch_size=10):
+async def async_run_agent_2(g:nx.Graph,out_file,client,batch_size=10):
     all_paths=find_all_paths(g)
     text_list=[]
     for path in all_paths:
@@ -69,9 +73,11 @@ async def async_run_agent_2(g:nx.Graph,out_file,batch_size=10):
     batches = [text_list[i:i + batch_size] for i in range(0, len(text_list), batch_size)]
     res=""
     for batch in tqdm(batches, total=len(batches), desc="异步并发执行中..."):
-        tasks = [asyncio.create_task(agent_2(s)) for s in batch]
-        r_list = await asyncio.gather(*tasks)
+        tasks = [asyncio.create_task(agent_2(s, client)) for s in batch]
+        r_list = await asyncio.gather(*tasks, return_exceptions=True)
         for r in r_list:
+            if isinstance(r, BaseException):
+                raise r
             if r is None:
                 continue
             res+=r+"\n--------------------------------\n"
@@ -80,22 +86,31 @@ async def async_run_agent_2(g:nx.Graph,out_file,batch_size=10):
     logger.info(f"Agent_2计算完毕，输出文件:{out_file}")
 
 
-def main():
-    args = init()
+async def run_audit(args, client):
     root_dir = scan_project_struct(args.d)
     md5=calculate_md5(print_source_dir(root_dir))
     logger.info("解析目录结构如下\n"+print_source_dir(root_dir))
     logger.info(f"项目MD5:{md5}")
     out_graph_file=f"{args.o}/{md5}.graphml"
     if not os.path.exists(out_graph_file):
-        source_file_lis=get_all_source_files_bfs(root_dir,chunk_token_size=C.llm.max_tokens)
+        source_file_lis=get_all_source_files_bfs(root_dir,chunk_token_size=C.llm.input_chunk_chars)
         logger.info("调用异步处理Agent_1...")
-        asyncio.run(async_run_agent_1(source_file_lis,out_file=out_graph_file,batch_size=args.b))
+        await async_run_agent_1(source_file_lis,out_file=out_graph_file,client=client,batch_size=args.b)
     else:
         logger.info("项目依赖解析文件存在，直接跳过")
     logger.info("调用异步处理Agent_2...")
     g = nx.read_graphml(out_graph_file)
-    asyncio.run(async_run_agent_2(g,out_file=f"{args.o}/{md5}_审计结果.log",batch_size=args.b))
+    await async_run_agent_2(g,out_file=f"{args.o}/{md5}_审计结果.log",client=client,batch_size=args.b)
     logger.success(f"输出成功,请在目录:{args.o}查看")
+async def async_main(args):
+    async with LLMFactory.create_client(config=C.llm) as client:
+        await run_audit(args, client)
+
+
+def main():
+    args = init()
+    asyncio.run(async_main(args))
+
+
 if __name__=="__main__":
     main()

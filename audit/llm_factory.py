@@ -1,154 +1,146 @@
-# LLM工厂类，用于创建不同的LLM客户端
-from typing import Any, Dict, List
-from openai import AsyncOpenAI
-from core import C
+"""按接口协议适配 LLM；厂商名称仅用于选择默认配置。"""
+import os
+from typing import Dict, List, Optional
+
+from openai import AsyncAzureOpenAI, AsyncOpenAI
+
+from core.models import LLMConfig
+
 
 class BaseLLMClient:
-    """基础LLM客户端抽象类"""
-    
-    def __init__(self, config):
+    def __init__(self, config: LLMConfig, provider: str):
         self.config = config
+        self.provider = provider
+        default_env = "AZURE_OPENAI_API_KEY" if provider == "azure" else f"{provider.upper()}_API_KEY"
+        env_name = config.api_key_env or default_env
+        # 显式指定环境变量时不回退到明文配置，避免使用错误的凭据。
+        self.api_key = os.getenv(env_name) if config.api_key_env else (
+            config.api_key or os.getenv(env_name)
+        )
+        if not self.api_key:
+            raise ValueError(f"请配置 {env_name} 环境变量或 llm.api_key")
         self.client = self._create_client()
-    
+
+    def _client_options(self):
+        return dict(api_key=self.api_key, timeout=self.config.timeout,
+                    max_retries=self.config.max_retries)
+
     def _create_client(self):
-        """创建具体的客户端实例，子类需要重写此方法"""
         raise NotImplementedError
-    
+
     async def chat_completion(self, messages: List[Dict[str, str]]) -> str:
-        """通用的聊天完成接口"""
+        raise NotImplementedError
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc_value, traceback):
+        await self.client.close()
+
+
+class OpenAIClient(BaseLLMClient):
+    """OpenAI Chat Completions 及其兼容接口。"""
+    DEFAULT_URLS = {
+        "openai": "https://api.openai.com/v1",
+        "qwen": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "glm": "https://open.bigmodel.cn/api/paas/v4",
+        "deepseek": "https://api.deepseek.com",
+    }
+
+    def _create_client(self):
+        base_url = self.config.base_url or self.DEFAULT_URLS.get(self.provider)
+        if not base_url:
+            raise ValueError("openai_compatible 需要设置 llm.base_url")
+        return AsyncOpenAI(base_url=base_url, **self._client_options())
+
+    async def chat_completion(self, messages: List[Dict[str, str]]) -> str:
         response = await self.client.chat.completions.create(
             model=self.config.model,
             messages=messages,
-            max_tokens=self.config.max_tokens
+            **{self.config.token_parameter: self.config.max_tokens},
         )
-        if response.choices:
-            return response.choices[0].message.content
-        else:
-            raise Exception(f"No response from {self.__class__.__name__}")
+        if not response.choices:
+            raise ValueError(f"{self.provider} 返回了空 choices")
+        choice = response.choices[0]
+        if choice.finish_reason == "length":
+            raise ValueError(f"{self.provider} 输出被截断，请增加 llm.max_tokens 或缩小输入")
+        text = choice.message.content
+        if not text or not text.strip():
+            raise ValueError(f"{self.provider} 没有返回可用文本")
+        return text
 
-class OpenAIClient(BaseLLMClient):
-    """OpenAI客户端"""
-    
-    def _create_client(self):
-        return AsyncOpenAI(
-            base_url=self.config.base_url,
-            api_key=self.config.api_key
-        )
 
 class AnthropicClient(BaseLLMClient):
-    """Anthropic Claude客户端"""
-    
     def _create_client(self):
         try:
-            import anthropic
-            return anthropic.AsyncAnthropic(
-                api_key=self.config.api_key,
-                base_url=self.config.base_url
-            )
-        except ImportError:
-            raise ImportError("请安装anthropic包: pip install anthropic")
-    
+            from anthropic import AsyncAnthropic
+        except ImportError as exc:
+            raise ImportError("使用 Claude 请安装 anthropic：pip install anthropic") from exc
+        options = self._client_options()
+        if self.config.base_url:
+            options["base_url"] = self.config.base_url
+        return AsyncAnthropic(**options)
+
     async def chat_completion(self, messages: List[Dict[str, str]]) -> str:
-        # Claude需要特殊处理system消息
-        system_message = None
-        user_messages = []
-        
-        for msg in messages:
-            if msg["role"] == "system":
-                system_message = msg["content"]
+        system = []
+        conversation = []
+        for message in messages:
+            if message["role"] == "system":
+                system.append(message["content"])
+            elif message["role"] in ("user", "assistant"):
+                conversation.append(message)
             else:
-                user_messages.append(msg)
-                
-        response = await self.client.messages.create(
-            model=self.config.model,
-            max_tokens=self.config.max_tokens,
-            system=system_message,
-            messages=user_messages
-        )
-        return response.content[0].text
+                raise ValueError(f"文本审计暂不支持 Claude 消息角色：{message['role']}")
+        options = dict(model=self.config.model, max_tokens=self.config.max_tokens,
+                       messages=conversation)
+        if system:
+            options["system"] = "\n\n".join(system)
+        response = await self.client.messages.create(**options)
+        if response.stop_reason == "max_tokens":
+            raise ValueError("Claude 输出被截断，请增加 llm.max_tokens 或缩小输入")
+        text = "\n".join(block.text for block in response.content if block.type == "text")
+        if not text.strip():
+            raise ValueError("Claude 没有返回可用文本")
+        return text
 
-class AzureClient(BaseLLMClient):
-    """Azure OpenAI客户端"""
-    
-    def _create_client(self):
-        # Azure需要特殊处理，需要endpoint和api_version字段
-        endpoint = getattr(self.config, 'endpoint', None) or self.config.base_url
-        api_version = getattr(self.config, 'api_version', '2024-02-15-preview')
-        
-        return AsyncOpenAI(
-            api_key=self.config.api_key,
-            api_version=api_version,
-            azure_endpoint=endpoint
-        )
 
-class QwenClient(BaseLLMClient):
-    """阿里通义千问客户端"""
-    
+class AzureClient(OpenAIClient):
+    """Azure 的带 api-version 的部署接口，model 填写部署名称。"""
     def _create_client(self):
-        return AsyncOpenAI(
-            api_key=self.config.api_key,
-            base_url=self.config.base_url
-        )
+        endpoint = self.config.endpoint or self.config.base_url or os.getenv("AZURE_OPENAI_ENDPOINT")
+        api_version = self.config.api_version or os.getenv("OPENAI_API_VERSION")
+        if not endpoint or not api_version:
+            raise ValueError("Azure 需要配置 llm.endpoint 和 llm.api_version")
+        return AsyncAzureOpenAI(azure_endpoint=endpoint, api_version=api_version,
+                               **self._client_options())
 
-class GLMClient(BaseLLMClient):
-    """智谱GLM客户端"""
-    
-    def _create_client(self):
-        return AsyncOpenAI(
-            api_key=self.config.api_key,
-            base_url=self.config.base_url
-        )
-
-class DeepSeekClient(BaseLLMClient):
-    """DeepSeek客户端"""
-    
-    def _create_client(self):
-        return AsyncOpenAI(
-            api_key=self.config.api_key,
-            base_url=self.config.base_url
-        )
 
 class LLMFactory:
-    """LLM工厂类"""
-    
-    # 注册所有支持的LLM提供商
     _PROVIDERS = {
         "openai": OpenAIClient,
+        "openai_compatible": OpenAIClient,
         "anthropic": AnthropicClient,
         "azure": AzureClient,
-        "qwen": QwenClient,
-        "glm": GLMClient,
-        "deepseek": DeepSeekClient,
+        "qwen": OpenAIClient,
+        "glm": OpenAIClient,
+        "deepseek": OpenAIClient,
     }
-    
-    @staticmethod
-    def create_client(provider: str = None) -> BaseLLMClient:
-        """根据配置创建对应的LLM客户端"""
-        if provider is None:
-            provider = C.llm.provider
-        
-        provider = provider.lower()
-        
-        # 检查是否支持该提供商
-        if provider not in LLMFactory._PROVIDERS:
-            supported = ", ".join(LLMFactory._PROVIDERS.keys())
-            raise ValueError(f"不支持的LLM提供商: {provider}。支持的提供商: {supported}")
-        
-        # 获取客户端类
-        client_class = LLMFactory._PROVIDERS[provider]
-        
-        # 使用统一的llm配置
-        return client_class(C.llm)
-    
+
+    @classmethod
+    def create_client(cls, provider: Optional[str] = None,
+                      config: Optional[LLMConfig] = None) -> BaseLLMClient:
+        if config is None:
+            from core import C
+            config = C.llm
+        provider = (provider if provider is not None else config.provider).strip().lower()
+        if provider not in cls._PROVIDERS:
+            raise ValueError(f"不支持的 LLM 提供商：{provider}；可选：{', '.join(cls._PROVIDERS)}")
+        return cls._PROVIDERS[provider](config, provider)
+
     @classmethod
     def get_supported_providers(cls) -> List[str]:
-        """获取所有支持的LLM提供商列表"""
-        return list(cls._PROVIDERS.keys())
-    
+        return list(cls._PROVIDERS)
+
     @classmethod
     def is_provider_supported(cls, provider: str) -> bool:
-        """检查是否支持指定的LLM提供商"""
-        return provider.lower() in cls._PROVIDERS
-
-# 全局LLM客户端实例
-llm_client = LLMFactory.create_client()
+        return provider.strip().lower() in cls._PROVIDERS

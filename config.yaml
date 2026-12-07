@@ -1,7 +1,7 @@
 # LLM配置
 llm:
   provider: deepseek  # 可选: openai, anthropic, azure, qwen, glm, deepseek
-  api_key: sk-xxxxxxxxxxxxxxxxxxxxxx  # 替换为你的API密钥
+  api_key: xxxx  # 替换为你的API密钥
   base_url: https://api.deepseek.com
   max_tokens: 4000
   model: deepseek-chat
@@ -19,7 +19,7 @@ project:
   exclude_dir:
   - node_modules
   - dist
-  - build
+  - resources
   - out
   - venv
   - .venv
